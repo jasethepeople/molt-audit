@@ -7,6 +7,7 @@ import type {
   ExecuteResponse,
   RuntimeContext,
 } from './types.js';
+import { DenialError } from './types.js';
 import { Loader } from './loader.js';
 import { EventBus } from './event-bus.js';
 import { withRetry } from './retry.js';
@@ -217,12 +218,15 @@ export class Router {
         };
       } catch (err) {
         attempts = (err as { attempts?: number }).attempts ?? 1;
+        // P1-b: a structured denial carries its code on the response error.
+        const denialCode = err instanceof DenialError ? err.code : undefined;
         response = {
           ok: false,
           target,
           error: {
             message: err instanceof Error ? err.message : String(err),
             stack: err instanceof Error ? err.stack : undefined,
+            ...(denialCode ? { code: denialCode } : {}),
           },
           durationMs: Date.now() - started,
           attempts,
@@ -256,24 +260,36 @@ export class Router {
     const reason = response.ok
       ? undefined
       : response.error?.message ?? 'execution failed';
+    // P1-b: a structured denial code identifies the denial directly. The
+    // legacy message regex stays only as a fallback for errors that carry no
+    // code, so existing verdicts are unchanged.
+    const denialCode =
+      !response.ok && typeof response.error?.code === 'string'
+        ? response.error.code
+        : undefined;
     const denied =
       !response.ok &&
-      /(token|approval|permission|denied|forbidden|unauthorized|caller)/i.test(
-        reason ?? '',
-      );
+      (denialCode !== undefined ||
+        /(token|approval|permission|denied|forbidden|unauthorized|caller)/i.test(
+          reason ?? '',
+        ));
+    const failed = !response.ok && !denied;
 
     return {
       caller: callerFromRequest(req),
       target: typeof req.target === 'string' ? req.target : String(req.target ?? ''),
       entry: req.entry === 'a2a' ? 'a2a' : 'rest',
-      outcome: denied ? 'denied' : 'allowed',
-      reason: denied ? reason : undefined,
+      // P0-a: a failed execution that is not a denial must not be recorded as
+      // a success. It gets its own outcome plus the real failure reason.
+      outcome: failed ? 'failed' : denied ? 'denied' : 'allowed',
+      reason: denied || failed ? reason : undefined,
+      denialCode,
       tokenId: tokenIdFromRequest(req),
       permissionVersion: req.permissionVersion,
       grantId: req.grantId,
       durationMs: response.durationMs ?? Date.now() - started,
       attempts: response.attempts ?? 0,
-      failed: !response.ok && !denied,
+      failed,
     };
   }
 }

@@ -6,6 +6,7 @@ import {
   readFile,
   readdir,
   rename,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import {
@@ -13,6 +14,7 @@ import {
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  randomBytes,
   sign,
 } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
@@ -63,11 +65,14 @@ function envInt(
   env: NodeJS.ProcessEnv,
   name: string,
   fallback: number,
+  min = 1,
 ): number {
   const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
   const value = Number(raw);
-  if (!Number.isFinite(value) || value <= 0) return fallback;
+  if (!Number.isFinite(value) || value < min || (min === 0 && value <= 0)) {
+    return fallback;
+  }
   return Math.floor(value);
 }
 
@@ -89,6 +94,10 @@ export class AuditLedger {
   private eventCount = 0;
   private segmentNumber = 0;
   private prevSegmentHeadHash?: string;
+
+  // P1-a: cross-writer lock. While set, this instance holds the audit log and
+  // no other writer (instance or process) may append.
+  private lockToken?: string;
 
   private alerts: AlertEngine;
 
@@ -130,6 +139,7 @@ export class AuditLedger {
       };
 
       if (observation.reason) payload.reason = observation.reason;
+      if (observation.denialCode) payload.denial_code = observation.denialCode;
       if (observation.tokenId) payload.token_id = observation.tokenId;
       if (observation.permissionVersion !== undefined) {
         payload.permission_version = observation.permissionVersion;
@@ -170,6 +180,81 @@ export class AuditLedger {
     await this.appendFreeze(payload);
   }
 
+  /** Release the audit-log write lock. Safe to call more than once. */
+  async close(): Promise<void> {
+    const token = this.lockToken;
+    if (!token) return;
+    this.lockToken = undefined;
+    try {
+      const raw = await readFile(this.lockPath(), 'utf8');
+      if (JSON.parse(raw).token === token) await unlink(this.lockPath());
+    } catch {
+      /* the lock file is already gone */
+    }
+  }
+
+  private lockPath(): string {
+    return path.join(this.auditDir, '.write-lock');
+  }
+
+  private async acquireWriteLock(): Promise<void> {
+    if (this.lockToken) return;
+    const token = `${process.pid}:${randomBytes(8).toString('hex')}`;
+    const waitMs = envInt(this.env, 'AUDIT_LOCK_WAIT_MS', 10_000, 0);
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      try {
+        await writeFile(
+          this.lockPath(),
+          `${JSON.stringify({ pid: process.pid, token, ts: Date.now() })}\n`,
+          { flag: 'wx', mode: 0o600 },
+        );
+        this.lockToken = token;
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      if (await this.stealStaleLock()) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `audit log is locked by another writer (${this.lockPath()})`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  /** Reclaim the lock only if its holder is provably gone (dead pid or stale ts). */
+  private async stealStaleLock(): Promise<boolean> {
+    let raw: string;
+    try {
+      raw = await readFile(this.lockPath(), 'utf8');
+    } catch {
+      return true; // lock vanished between EEXIST and the read — retry now
+    }
+    try {
+      const info = JSON.parse(raw) as { pid?: number; ts?: number };
+      let holderAlive = true;
+      if (typeof info.pid === 'number' && info.pid !== process.pid) {
+        try {
+          process.kill(info.pid, 0);
+        } catch {
+          holderAlive = false;
+        }
+      }
+      const staleTs =
+        typeof info.ts !== 'number' ||
+        Date.now() - info.ts > 60_000;
+      if (!holderAlive || staleTs) {
+        await unlink(this.lockPath());
+        return true;
+      }
+      return false;
+    } catch {
+      return false; // unreadable lock content: treat as a live writer
+    }
+  }
+
   private ensureReady(): Promise<void> {
     if (!this.ready) {
       this.ready = this.init().catch((error) => {
@@ -182,6 +267,7 @@ export class AuditLedger {
 
   private async init(): Promise<void> {
     await mkdir(this.auditDir, { recursive: true });
+    await this.acquireWriteLock();
     await this.loadOrCreateIdentity();
     await this.ensurePublicPem();
     await this.scanSegments();
@@ -358,7 +444,7 @@ export class AuditLedger {
   private async appendEvent(
     type: string,
     payload: unknown,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<Record<string, unknown> & { type: string; payload?: unknown }> {
     const body = {
       seq: this.nextSeq,
       ts: Math.floor(Date.now() / 1000),

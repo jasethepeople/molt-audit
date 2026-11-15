@@ -70,7 +70,45 @@ export interface ExecuteResponse {
   ok: boolean;
   target: string;
   result?: unknown;
-  error?: { message: string; stack?: string };
+  error?: { message: string; stack?: string; code?: string };
   durationMs: number;
   attempts: number;
+}
+
+// ---------------------------------------------------------------------------
+// Structured denial codes (P1-b)
+// ---------------------------------------------------------------------------
+
+/**
+ * Token-family denial codes. A denial that carries one of these codes counts
+ * as an R1 token failure for alerting, without matching the denial message.
+ */
+export const TOKEN_DENIAL_CODES = [
+  'TOKEN_MISSING',
+  'TOKEN_EXPIRED',
+  'TOKEN_REPLAY',
+  'TOKEN_CROSS_TARGET',
+  'TOKEN_UNAUTHORIZED',
+  'TOKEN_INVALID',
+] as const;
+
+export type TokenDenialCode = (typeof TOKEN_DENIAL_CODES)[number];
+
+export function isTokenDenialCode(code: string): boolean {
+  return (TOKEN_DENIAL_CODES as readonly string[]).includes(code);
+}
+
+/**
+ * A denial thrown with a structured code. The code travels with the error
+ * (and then into the audit payload as `denial_code`) instead of being guessed
+ * from the message text.
+ */
+export class DenialError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'DenialError';
+    this.code = code;
+  }
 }

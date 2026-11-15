@@ -14,6 +14,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { Router } from '../src/router.js';
+import { AuditLedger } from '../src/audit/audit-ledger.js';
+import { DenialError } from '../src/types.js';
 import type { ExecuteRequest } from '../src/types.js';
 
 // @ts-expect-error - verifier.mjs is supplied by the L1 file pack.
@@ -55,6 +57,23 @@ function loaderThrowing(message: string) {
       },
       run: async () => {
         throw new Error(message);
+      },
+    }),
+  } as any;
+}
+
+function loaderThrowingError(error: Error) {
+  return {
+    load: async () => ({
+      def: {
+        key: 'test_component',
+        name: 'test component',
+        description: '',
+        version: '1.0.0',
+        type: 'action',
+      },
+      run: async () => {
+        throw error;
       },
     }),
   } as any;
@@ -156,6 +175,28 @@ describe('gateway audit ledger', () => {
       'reason',
       'target',
     ]);
+  });
+  it('logs a failed non-denial execution as outcome "failed" with the real reason', async () => {
+    const root = await makeRoot();
+    const router = new Router(root, {
+      loader: loaderThrowing('component crashed: disk full'),
+    });
+
+    await router.execute({
+      target: 'external/app/action',
+      entry: 'rest',
+      callerId: 'alice',
+      approvalToken: 'tok-1',
+    });
+
+    const auditDir = path.join(root, 'audit');
+    const events = await readEvents(auditDir);
+    const execution = events.find((event) => event.type === 'gateway.execution');
+
+    expect(execution).toBeTruthy();
+    // P0-a regression: a crashed component must not look like a success.
+    expect(execution.payload.outcome).toBe('failed');
+    expect(execution.payload.reason).toBe('component crashed: disk full');
   });
 
   it('never writes the approval-token value into the audit directory', async () => {
@@ -373,6 +414,113 @@ describe('gateway audit ledger', () => {
         cwd: process.cwd(),
       }),
     ).rejects.toMatchObject({ code: 1 });
+  });
+
+  it('P1-b: a structured denial carries its code and still raises the token_failure alert', async () => {
+    const root = await makeRoot();
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const router = new Router(root, {
+      loader: loaderThrowingError(new DenialError('TOKEN_REPLAY', 'replayed approval token')),
+    });
+
+    await router.execute({
+      target: 'external/app/action',
+      entry: 'rest',
+      callerId: 'alice',
+    });
+
+    const auditDir = path.join(root, 'audit');
+    const events = await readEvents(auditDir);
+    const execution = events.find((event) => event.type === 'gateway.execution');
+
+    expect(execution.payload.outcome).toBe('denied');
+    expect(execution.payload.reason).toBe('replayed approval token');
+    expect(execution.payload.denial_code).toBe('TOKEN_REPLAY');
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'gateway.alert' &&
+          event.payload.rule === 'token_failure',
+      ),
+    ).toBe(true);
+    expect(stderr.mock.calls.some((call) => String(call[0]).includes('AUDIT ALERT'))).toBe(true);
+  });
+
+  it('P1-b: a non-token denial code does not raise the token_failure alert', async () => {
+    const root = await makeRoot();
+    const router = new Router(root, {
+      loader: loaderThrowingError(new DenialError('PERMISSION_REVOKED', 'permission revoked')),
+    });
+
+    await router.execute({
+      target: 'external/app/action',
+      entry: 'rest',
+      callerId: 'carol',
+    });
+
+    const events = await readEvents(path.join(root, 'audit'));
+    const execution = events.find((event) => event.type === 'gateway.execution');
+    expect(execution.payload.outcome).toBe('denied');
+    expect(execution.payload.denial_code).toBe('PERMISSION_REVOKED');
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'gateway.alert' &&
+          event.payload.rule === 'token_failure',
+      ),
+    ).toBe(false);
+  });
+
+  it('P1-a: only one writer holds the audit log; a second writer is refused', async () => {
+    const root = await makeRoot();
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const first = new AuditLedger(root);
+    await first.recordExecution({
+      caller: 'alice',
+      target: 'external/app/action',
+      entry: 'rest',
+      outcome: 'allowed',
+      durationMs: 1,
+      attempts: 1,
+    });
+
+    const second = new AuditLedger(root, { env: { AUDIT_LOCK_WAIT_MS: '200' } });
+    // recordExecution reports append failures on stderr rather than throwing,
+    // so the observable contract is: refusal logged, nothing written.
+    await second.recordExecution({
+      caller: 'mallory',
+      target: 'external/app/action',
+      entry: 'rest',
+      outcome: 'allowed',
+      durationMs: 1,
+      attempts: 1,
+    });
+    expect(
+      stderr.mock.calls.some((call) =>
+        String(call[0]).includes('audit log is locked by another writer'),
+      ),
+    ).toBe(true);
+
+    // The first ledger is untouched and still verifies.
+    const verification = await verifyMoltPackage(path.join(root, 'audit'));
+    expect(verification.valid).toBe(true);
+    const events = await readEvents(path.join(root, 'audit'));
+    expect(events).toHaveLength(1);
+    expect(events[0].payload.caller).toBe('alice');
+
+    // After the holder releases the lock, the second writer can append.
+    await first.close();
+    await second.recordExecution({
+      caller: 'mallory',
+      target: 'external/app/action',
+      entry: 'rest',
+      outcome: 'allowed',
+      durationMs: 1,
+      attempts: 1,
+    });
+    const after = await readEvents(path.join(root, 'audit'));
+    expect(after).toHaveLength(2);
+    await second.close();
   });
 
   it('logs both entry points with the same shape, differing only in entry', async () => {

@@ -1,11 +1,15 @@
+import { isTokenDenialCode } from '../types.js';
+
 export type AuditEntry = 'rest' | 'a2a';
 
 export interface AuditExecutionObservation {
   caller: string;
   target: string;
   entry: AuditEntry;
-  outcome: 'allowed' | 'denied';
+  outcome: 'allowed' | 'denied' | 'failed';
   reason?: string;
+  /** P1-b: structured denial code, present when the denial carried one. */
+  denialCode?: string;
   tokenId?: string;
   permissionVersion?: string | number;
   grantId?: string;
@@ -85,9 +89,16 @@ export class AlertEngine {
         : 'unknown';
     const target = typeof payload.target === 'string' ? payload.target : '';
     const reason = typeof payload.reason === 'string' ? payload.reason : '';
+    // P1-b: when the denial carried a structured code, R1 token detection
+    // uses the code; the message regex remains only as a legacy fallback.
+    const denialCode =
+      typeof payload.denial_code === 'string' ? payload.denial_code : '';
+    const tokenFailure = denialCode
+      ? isTokenDenialCode(denialCode)
+      : isTokenFailure(reason);
 
     // R1: any approval-token rejection alerts immediately.
-    if (outcome === 'denied' && isTokenFailure(reason)) {
+    if (outcome === 'denied' && tokenFailure) {
       await this.emitAlert({
         rule: 'token_failure',
         caller,
